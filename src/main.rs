@@ -1,18 +1,20 @@
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
-use bannix::config::{AppConfig, JailConfig};
+use bannix::c_ffi::KernelProbeBridge;
+use bannix::config::AppConfig;
 use bannix::engine::ban_registry::BanRegistry;
-use bannix::engine::matcher::PatternMatcher;
-use bannix::engine::parser::IpParser;
-use bannix::engine::tracker::{SlidingWindowTracker, StrikeResult};
+use bannix::engine::metrics::DaemonMetrics;
+use bannix::engine::tracker::SubnetOffenseTracker;
 use bannix::firewall::{self, FirewallBackend};
-use bannix::watcher::{InotifyWatcher, JournalWatcher};
+use bannix::ipc::IpcContext;
+use bannix::runtime::JailRuntimeManager;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -30,17 +32,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "status" | "ping" => {
+            "status" | "ping" | "reload" | "metrics" => {
                 subcommand = Some(args[i].clone());
             }
-            "unban" | "ban" => {
+            "unban" | "ban" | "check-ip" | "check" => {
                 subcommand = Some(args[i].clone());
                 while i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     sub_args.push(args[i + 1].clone());
                     i += 1;
                 }
             }
-            "list" | "banned" | "bans" | "jails" => {
+            "list" | "banned" | "bans" | "jails" | "strikes" => {
                 subcommand = Some(args[i].clone());
                 while i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     sub_args.push(args[i + 1].clone());
@@ -102,25 +104,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let request = match cmd.as_str() {
             "status" => "STATUS".to_string(),
             "ping" => "PING".to_string(),
+            "reload" => "RELOAD".to_string(),
+            "metrics" => "METRICS".to_string(),
             "list" => {
-                let is_banned_sub = sub_args.first().map(|s| s.as_str()) == Some("banned")
-                    || sub_args.first().map(|s| s.as_str()) == Some("bans");
-                if is_banned_sub {
+                let first = sub_args.first().map(|s| s.as_str());
+                if first == Some("banned") || first == Some("bans") {
                     let jail = sub_args.get(1).map(|s| s.as_str()).unwrap_or("");
                     if json_output {
                         format!("BANNED_JSON {}", jail).trim().to_string()
                     } else {
                         format!("BANNED {}", jail).trim().to_string()
                     }
-                } else if sub_args.first().map(|s| s.as_str()) == Some("jails") {
+                } else if first == Some("jails") {
                     let jail = sub_args.get(1).map(|s| s.as_str()).unwrap_or("");
                     if json_output {
                         format!("LIST_JSON {}", jail).trim().to_string()
                     } else {
                         format!("LIST {}", jail).trim().to_string()
                     }
+                } else if first == Some("strikes") {
+                    let jail = sub_args.get(1).map(|s| s.as_str()).unwrap_or("");
+                    if json_output {
+                        format!("STRIKES_JSON {}", jail).trim().to_string()
+                    } else {
+                        format!("STRIKES {}", jail).trim().to_string()
+                    }
                 } else {
-                    let jail = sub_args.first().map(|s| s.as_str()).unwrap_or("");
+                    let jail = first.unwrap_or("");
                     if json_output {
                         format!("LIST_JSON {}", jail).trim().to_string()
                     } else {
@@ -144,18 +154,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format!("LIST {}", jail).trim().to_string()
                 }
             }
+            "strikes" => {
+                let jail = sub_args.first().map(|s| s.as_str()).unwrap_or("");
+                if json_output {
+                    format!("STRIKES_JSON {}", jail).trim().to_string()
+                } else {
+                    format!("STRIKES {}", jail).trim().to_string()
+                }
+            }
+            "check-ip" | "check" => {
+                if sub_args.is_empty() {
+                    eprintln!("Error: Missing IP address to inspect.");
+                    eprintln!("Usage: bannix check-ip <IP> [--json]");
+                    std::process::exit(1);
+                }
+                if json_output {
+                    format!("CHECK_IP_JSON {}", sub_args[0])
+                } else {
+                    format!("CHECK_IP {}", sub_args[0])
+                }
+            }
             "unban" => {
                 if sub_args.is_empty() {
-                    eprintln!("Error: Missing IP address to unban.");
-                    eprintln!("Usage: bannix unban <IP>");
+                    eprintln!("Error: Missing IP address or CIDR to unban.");
+                    eprintln!("Usage: bannix unban <IP|CIDR>");
                     std::process::exit(1);
                 }
                 format!("UNBAN {}", sub_args[0])
             }
             "ban" => {
                 if sub_args.is_empty() {
-                    eprintln!("Error: Missing IP address to ban.");
-                    eprintln!("Usage: bannix ban <IP> [SECONDS]");
+                    eprintln!("Error: Missing IP address or CIDR to ban.");
+                    eprintln!("Usage: bannix ban <IP|CIDR> [SECONDS]");
                     std::process::exit(1);
                 }
                 let timeout = sub_args.get(1).map(|s| s.as_str()).unwrap_or("3600");
@@ -190,11 +220,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Starting bannix v{} (Ultra-Lightweight IPS)...", VERSION);
     if dry_run {
-        println!("⚠️ Running in DRY-RUN mode. No firewall rules or webhooks will be applied.");
+        println!("⚠️ Running in DRY-RUN mode. No firewall rules will be applied.");
     }
 
     let cfg = match AppConfig::load_from_file(&config_path) {
         Ok(c) => {
+            if let Err(err) = c.validate() {
+                eprintln!(
+                    "Error validating configuration {:?}: {}",
+                    config_path, err
+                );
+                std::process::exit(1);
+            }
             println!("Loaded configuration from {:?}", config_path);
             c
         }
@@ -215,10 +252,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subscriber = FmtSubscriber::builder().with_max_level(log_level).finish();
     let _ = tracing::subscriber::set_global_default(subscriber);
 
+    let kernel_ver =
+        KernelProbeBridge::get_kernel_release().unwrap_or_else(|| "unknown".to_string());
+    let host_env = KernelProbeBridge::detect_env();
+    let has_net_admin = KernelProbeBridge::has_net_admin();
+
     info!(
-        "bannix daemon initialized (log_level: {}, backend: {}, dry_run: {})",
-        cfg.daemon.log_level, cfg.daemon.backend, dry_run
+        "bannix daemon initialized (kernel: {}, env: {}, cap_net_admin: {}, log_level: {}, backend: {}, dry_run: {})",
+        kernel_ver, host_env, has_net_admin, cfg.daemon.log_level, cfg.daemon.backend, dry_run
     );
+
+    if !dry_run && !has_net_admin {
+        warn!(
+            "Process lacks CAP_NET_ADMIN capability; kernel firewall operations may fail unless granted."
+        );
+    }
 
     // Initialize Firewall Backend
     let mut fw = firewall::detect_backend(&cfg.daemon.backend, &cfg.daemon.table_name);
@@ -233,19 +281,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bans_arc = Arc::new(RwLock::new(BanRegistry::new()));
     let state_file = BanRegistry::default_state_path();
     let loaded_count = bans_arc
-        .write()
+        .read()
         .unwrap()
         .load_from_file(&state_file)
         .unwrap_or(0);
     if loaded_count > 0 {
         info!(
-            "Loaded {} active ban(s) from persistent state file",
+            "Loaded {} active ban/subnet entry(s) from persistent state file",
             loaded_count
         );
         if !dry_run {
             let now = BanRegistry::current_timestamp();
-            let loaded = bans_arc.read().unwrap().list_active(None);
-            for ban in loaded {
+            let loaded_ips = bans_arc.read().unwrap().list_active(None);
+            for ban in loaded_ips {
                 let remaining = ban.remaining_secs(now).unwrap_or(0);
                 if let Err(e) = fw.ban_ip(ban.ip, remaining) {
                     warn!(
@@ -254,62 +302,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            let loaded_subnets = bans_arc.read().unwrap().list_active_subnets(None);
+            for sub in loaded_subnets {
+                let remaining = sub.remaining_secs(now).unwrap_or(0);
+                if let Err(e) = fw.ban_subnet(sub.subnet, remaining) {
+                    warn!(
+                        "Failed to restore persistent subnet ban {} to firewall: {}",
+                        sub.subnet, e
+                    );
+                }
+            }
         }
     }
     if !dry_run {
         let kernel_bans = fw.list_banned();
-        bans_arc.write().unwrap().sync_with_kernel(&kernel_bans);
-        let _ = bans_arc.read().unwrap().save_to_file(&state_file);
+        let kernel_subnets = fw.list_banned_subnets();
+        let reg = bans_arc.read().unwrap();
+        reg.sync_with_kernel(&kernel_bans);
+        reg.sync_subnets_with_kernel(&kernel_subnets);
+        let _ = reg.save_to_file(&state_file);
     }
 
     let firewall_arc: Arc<Mutex<Box<dyn FirewallBackend>>> = Arc::new(Mutex::new(fw));
     let cfg_arc = Arc::new(RwLock::new(cfg));
+    let subnet_tracker_arc = Arc::new(SubnetOffenseTracker::new());
+    let metrics_arc = Arc::new(DaemonMetrics::new());
 
-    // Spawn Jail Workers
-    {
-        let cfg_read = cfg_arc.read().unwrap();
-        let mut active_jails = 0;
-        for (jail_name, jail) in &cfg_read.jails {
-            if !jail.enabled {
-                continue;
+    // Launch Jail Runtime Manager (supports live SIGHUP & IPC hot-reload)
+    let mut manager = JailRuntimeManager::new(
+        config_path.clone(),
+        Arc::clone(&cfg_arc),
+        Arc::clone(&firewall_arc),
+        Arc::clone(&bans_arc),
+        Arc::clone(&subnet_tracker_arc),
+        Arc::clone(&metrics_arc),
+        dry_run,
+    );
+    let active_jails = manager.spawn_initial_jails();
+    info!(
+        "All active jails launched (total: {}). Daemon listening for attacks.",
+        active_jails
+    );
+    let runtime_arc = Arc::new(Mutex::new(manager));
+
+    // Spawn Debounced Persistent State Flusher (caps disk writes during massive botnet floods)
+    let bans_flush_ref = Arc::clone(&bans_arc);
+    let metrics_flush_ref = Arc::clone(&metrics_arc);
+    let state_file_flush = state_file.clone();
+    let flusher_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if let Ok(true) = bans_flush_ref.read().unwrap().flush_if_dirty(&state_file_flush) {
+                metrics_flush_ref
+                    .state_flushes_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            active_jails += 1;
-            let jail_name_cloned = jail_name.clone();
-            let jail_cloned = jail.clone();
-            let cfg_ref = Arc::clone(&cfg_arc);
-            let fw_ref = Arc::clone(&firewall_arc);
-            let bans_ref = Arc::clone(&bans_arc);
-
-            tokio::spawn(async move {
-                run_jail_worker(
-                    jail_name_cloned,
-                    jail_cloned,
-                    cfg_ref,
-                    fw_ref,
-                    bans_ref,
-                    dry_run,
-                )
-                .await;
-            });
         }
-        info!(
-            "All active jails launched (total: {}). Daemon listening for attacks.",
-            active_jails
-        );
-    }
+    });
 
     // Start IPC Control Socket Server
     let socket_path = bannix::ipc::resolve_socket_path(&cfg_arc.read().unwrap().daemon.socket_path);
-    let start_time = std::time::Instant::now();
+    let start_time = Instant::now();
     let socket_path_cloned = socket_path.clone();
-    let cfg_ipc = Arc::clone(&cfg_arc);
-    let fw_ipc = Arc::clone(&firewall_arc);
-    let bans_ipc = Arc::clone(&bans_arc);
+    let ipc_ctx = IpcContext {
+        cfg: Arc::clone(&cfg_arc),
+        fw: Arc::clone(&firewall_arc),
+        bans: Arc::clone(&bans_arc),
+        metrics: Arc::clone(&metrics_arc),
+        runtime: Some(Arc::clone(&runtime_arc)),
+        start_time,
+    };
 
-    tokio::spawn(async move {
-        if let Err(e) =
-            bannix::ipc::run_ipc_server(socket_path_cloned, cfg_ipc, fw_ipc, bans_ipc, start_time)
-                .await
+    let ipc_handle = tokio::spawn(async move {
+        if let Err(e) = bannix::ipc::run_ipc_server_with_context(socket_path_cloned, ipc_ctx).await
         {
             error!("Failed to run IPC server: {}", e);
         }
@@ -330,26 +397,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             _ = sighup.recv() => {
-                info!("Received SIGHUP. Reloading configuration from {:?}...", config_path);
-                match AppConfig::load_from_file(&config_path) {
-                    Ok(new_cfg) => {
-                        let mut cfg_write = cfg_arc.write().unwrap();
-                        *cfg_write = new_cfg;
-                        info!("Configuration successfully reloaded! Active whitelist count: {}", cfg_write.whitelist.ips.len());
+                info!("Received SIGHUP. Reloading configuration & reconciling jail workers from {:?}...", config_path);
+                let reload_res = runtime_arc.lock().unwrap().reload_from_disk();
+                match reload_res {
+                    Ok(summary) => {
+                        for w in &summary.warnings {
+                            warn!("Config reload warning: {}", w);
+                        }
+                        info!(
+                            "Configuration hot-reloaded! Active jails: {} (started: {}, updated: {}, stopped: {}, unchanged: {}), whitelist: {} entries",
+                            summary.active_jails,
+                            summary.started,
+                            summary.updated,
+                            summary.stopped,
+                            summary.unchanged,
+                            summary.whitelist_count
+                        );
                     }
                     Err(e) => {
-                        error!("Failed to reload configuration: {}. Retaining previous configuration.", e);
+                        error!("Failed to reload configuration: {}. Retaining previous configuration & workers.", e);
                     }
                 }
             }
         }
     }
 
+    // Stop workers, flusher, and IPC server cleanly
+    runtime_arc.lock().unwrap().shutdown_all();
+    flusher_handle.abort();
+    ipc_handle.abort();
+
     // Cleanup IPC socket
     let _ = std::fs::remove_file(&socket_path);
 
-    // Save persistent ban state
-    let _ = bans_arc.read().unwrap().save_to_file(&state_file);
+    // Final atomic save of persistent ban state
+    if bans_arc.read().unwrap().save_to_file(&state_file).is_ok() {
+        metrics_arc
+            .state_flushes_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     // Cleanup on exit if configured
     let purge_on_exit = cfg_arc.read().unwrap().daemon.purge_on_exit;
@@ -373,23 +459,27 @@ fn print_help() {
     println!("Usage: bannix [COMMAND] [OPTIONS]");
     println!();
     println!("Commands:");
-    println!("  status               Show daemon status, uptime, backend, and active jails");
-    println!("  list [JAIL]          List configured jails, status, and ban counts (or details of a jail)");
-    println!("  banned [JAIL]        List all currently banned IPs in the kernel firewall");
-    println!("  unban <IP>           Manually unban an IP from kernel firewall");
-    println!("  ban <IP> [SECONDS]   Manually ban an IP (default: 3600 seconds)");
-    println!("  ping                 Test connectivity to running bannix daemon");
+    println!("  status                 Show daemon status, uptime, backend, policies, and active jails");
+    println!("  list [JAIL]            List configured jails, status, and ban counts (or details of a jail)");
+    println!("  banned [JAIL]          List all currently banned IPs and CIDR subnets");
+    println!("  strikes [JAIL]         List offending IPs currently accumulating strikes");
+    println!("  check-ip <IP>          Inspect whitelist, ban, subnet ban, strike, and recidive state for an IP");
+    println!("  reload                 Hot-reload configuration and reconcile jail workers via IPC");
+    println!("  metrics                Export daemon and per-jail metrics in Prometheus exposition format");
+    println!("  unban <IP|CIDR>        Manually unban an IP or subnet and reset its strike/recidive history");
+    println!("  ban <IP|CIDR> [SECS]   Manually ban an IP or CIDR subnet (default: 3600 seconds)");
+    println!("  ping                   Test connectivity to running bannix daemon");
     println!();
     println!("Options:");
-    println!("  -c, --config <PATH>  Path to configuration file (default: config/bannix.toml)");
+    println!("  -c, --config <PATH>    Path to configuration file (default: config/bannix.toml)");
     println!(
-        "  -s, --socket <PATH>  Path to IPC control socket (default: /run/bannix/bannix.sock)"
+        "  -s, --socket <PATH>    Path to IPC control socket (default: /run/bannix/bannix.sock)"
     );
-    println!("  -j, --json           Output in JSON format (for list and banned commands)");
-    println!("      --dry-run        Simulate attacks and rate-limiting without modifying kernel firewall");
-    println!("      --test-config    Validate syntax and semantics of configuration and exit");
-    println!("  -v, --version        Show version information");
-    println!("  -h, --help           Show help information");
+    println!("  -j, --json             Output in JSON format (for list, banned, strikes, check-ip)");
+    println!("      --dry-run          Simulate attacks and rate-limiting without modifying kernel firewall");
+    println!("      --test-config      Validate syntax and semantics of configuration and exit");
+    println!("  -v, --version          Show version information");
+    println!("  -h, --help             Show help information");
 }
 
 fn run_config_test(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -402,195 +492,44 @@ fn run_config_test(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    println!("  ✓ TOML syntax and structure: Valid");
-    println!(
-        "  ✓ Daemon backend: '{}', log_level: '{}'",
-        cfg.daemon.backend, cfg.daemon.log_level
-    );
-
-    // Validate whitelist
-    for entry in &cfg.whitelist.ips {
-        let trimmed = entry.trim();
-        if trimmed.parse::<std::net::IpAddr>().is_err() && trimmed.split_once('/').is_none() {
-            eprintln!("❌ Invalid whitelist entry: '{}'", entry);
+    let warnings = match cfg.validate() {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("❌ Configuration validation FAILED: {}", err);
             std::process::exit(1);
         }
+    };
+
+    for w in &warnings {
+        eprintln!("⚠️ Warning: {}", w);
     }
+
+    println!("  ✓ TOML syntax and structure: Valid");
+    println!(
+        "  ✓ Daemon backend: '{}', table: '{}', log_level: '{}'",
+        cfg.daemon.backend, cfg.daemon.table_name, cfg.daemon.log_level
+    );
     println!(
         "  ✓ Whitelist entries: {} validated",
         cfg.whitelist.ips.len()
     );
-
-    // Validate jails
-    let mut valid_jails = 0;
-    for (name, jail) in &cfg.jails {
-        if jail.patterns.is_empty() && jail.enabled {
-            eprintln!(
-                "⚠️ Warning: Jail '{}' is enabled but has no patterns defined.",
-                name
-            );
-        }
-        if let Err(e) = PatternMatcher::new(&jail.patterns) {
-            eprintln!("❌ Jail '{}' pattern compilation FAILED: {}", name, e);
-            std::process::exit(1);
-        }
-        valid_jails += 1;
-    }
+    println!(
+        "  ✓ Protection policies: recidive={} (window: {}s, mult: {}x), subnet_ban={} (v4:/{}, v6:/{}, threshold: {})",
+        cfg.recidive.enabled,
+        cfg.recidive.window,
+        cfg.recidive.multiplier,
+        cfg.subnet_ban.enabled,
+        cfg.subnet_ban.ipv4_prefix,
+        cfg.subnet_ban.ipv6_prefix,
+        cfg.subnet_ban.threshold
+    );
     println!(
         "  ✓ Jails configured: {} (compiled DFA pattern engines successfully)",
-        valid_jails
+        cfg.jails.len()
     );
 
     println!("\n✅ Configuration syntax and logic are completely VALID!");
     Ok(())
-}
-
-async fn run_jail_worker(
-    name: String,
-    jail: JailConfig,
-    cfg: Arc<RwLock<AppConfig>>,
-    fw: Arc<Mutex<Box<dyn FirewallBackend>>>,
-    bans: Arc<RwLock<BanRegistry>>,
-    dry_run: bool,
-) {
-    info!(
-        "Starting jail '{}' monitoring '{}' (mode: {})",
-        name, jail.log_path, jail.mode
-    );
-
-    let matcher = match PatternMatcher::new(&jail.patterns) {
-        Ok(m) => m,
-        Err(e) => {
-            error!("Failed to compile patterns for jail '{}': {}", name, e);
-            return;
-        }
-    };
-
-    let tracker = SlidingWindowTracker::new(jail.findtime, jail.maxretry);
-
-    if jail.mode == "journald" {
-        let mut journal = JournalWatcher::new(&jail.log_path);
-        let mut last_prune = SlidingWindowTracker::current_timestamp();
-
-        loop {
-            journal.poll_next_lines(|line| {
-                process_line_event(
-                    &name, line, &matcher, &tracker, &cfg, &jail, &fw, &bans, dry_run,
-                );
-            });
-
-            let now = SlidingWindowTracker::current_timestamp();
-            if now.saturating_sub(last_prune) >= 60 {
-                tracker.prune_expired();
-                last_prune = now;
-            }
-
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    } else {
-        let mut inotify = loop {
-            match InotifyWatcher::new(&jail.log_path, true) {
-                Ok(w) => break w,
-                Err(e) => {
-                    warn!(
-                        "Could not open '{}' for jail '{}': {}. Retrying in 5 seconds...",
-                        jail.log_path, name, e
-                    );
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }
-        };
-
-        let mut last_prune = SlidingWindowTracker::current_timestamp();
-
-        loop {
-            let _ = inotify.poll_next_lines(200, |line| {
-                process_line_event(
-                    &name, line, &matcher, &tracker, &cfg, &jail, &fw, &bans, dry_run,
-                );
-            });
-
-            let now = SlidingWindowTracker::current_timestamp();
-            if now.saturating_sub(last_prune) >= 60 {
-                tracker.prune_expired();
-                last_prune = now;
-            }
-
-            tokio::task::yield_now().await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_line_event(
-    jail_name: &str,
-    line: &[u8],
-    matcher: &PatternMatcher,
-    tracker: &SlidingWindowTracker,
-    cfg_arc: &Arc<RwLock<AppConfig>>,
-    jail: &JailConfig,
-    fw: &Arc<Mutex<Box<dyn FirewallBackend>>>,
-    bans: &Arc<RwLock<BanRegistry>>,
-    dry_run: bool,
-) {
-    if !matcher.is_match(line) {
-        return;
-    }
-
-    let ip = match IpParser::extract_ip_from_bytes(line) {
-        Some(ip) => ip,
-        None => return,
-    };
-
-    let now = SlidingWindowTracker::current_timestamp();
-    let result = {
-        let cfg = cfg_arc.read().unwrap();
-        tracker.evaluate_strike(ip, now, |target_ip| cfg.is_ip_whitelisted(target_ip))
-    };
-
-    match result {
-        StrikeResult::Whitelisted => {
-            // Whitelisted IP, do nothing
-        }
-        StrikeResult::Recorded { strikes } => {
-            info!(
-                "Jail '{}': Strike {}/{} for IP {}",
-                jail_name, strikes, jail.maxretry, ip
-            );
-        }
-        StrikeResult::BanTriggered { strikes } => {
-            warn!(
-                "🚨 Jail '{}': Triggering ban for IP {} (strikes: {}, bantime: {}s)",
-                jail_name, ip, strikes, jail.bantime
-            );
-
-            if !dry_run {
-                // Direct Kernel Ban (in-process Netlink, zero subprocess!)
-                let mut fw_lock = fw.lock().unwrap();
-                if let Err(e) = fw_lock.ban_ip(ip, jail.bantime) {
-                    error!("Failed to ban IP {} via firewall: {}", ip, e);
-                } else {
-                    info!("Successfully banned IP {} in kernel firewall", ip);
-                    bans.write()
-                        .unwrap()
-                        .record_ban(ip, jail_name, jail.bantime);
-                    let _ = bans
-                        .read()
-                        .unwrap()
-                        .save_to_file(BanRegistry::default_state_path());
-                }
-            } else {
-                info!("[DRY-RUN] Would ban IP {} for {}s", ip, jail.bantime);
-                bans.write()
-                    .unwrap()
-                    .record_ban(ip, jail_name, jail.bantime);
-                let _ = bans
-                    .read()
-                    .unwrap()
-                    .save_to_file(BanRegistry::default_state_path());
-            }
-        }
-    }
 }
 
 #[cfg(test)]

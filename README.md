@@ -28,8 +28,10 @@ While Python-based alternatives like Fail2ban spawn hundreds of shell subprocess
 - **Microsecond Pattern Matching**: Linear-time $O(n)$ pattern searching powered by the **Aho-Corasick DFA** algorithm—immune to Regular Expression Denial of Service (ReDoS).
 - **Zero-Copy IP Parser**: Extracts IPv4 and IPv6 addresses directly from raw log byte buffers without heap allocations.
 - **Kernel-Level Expiry**: Uses native kernel set timeouts (`NFTA_SET_ELEM_TIMEOUT`). The kernel unbans automatically—no userland polling threads required.
-- **Dual Log Ingestion**: High-performance non-blocking `inotify` + `epoll` pipeline with automatic log rotation handling and native systemd `journald` support.
-- **Zero-Downtime Hot Reload**: Update configuration and jail definitions on the fly without interrupting log streams via `SIGHUP` or `systemctl reload`.
+- **Progressive Recidive Escalation**: Automatically escalates repeat offenders (`1h → 6h → 24h → Permanent`) across daemon restarts.
+- **Botnet CIDR Subnet Banning**: Automatically detects distributed sweeps from the same `/24` (IPv4) or `/64` (IPv6) block and drops the entire subnet using native `nftables` interval sets (`flags interval,timeout`) while safeguarding whitelisted admin subnets.
+- **Dual Log Ingestion**: Non-blocking async `inotify` (`AsyncFd`) pipeline with automatic log rotation handling and native `systemd-journald` streaming support.
+- **Zero-Downtime Hot Reload & Prometheus Telemetry**: Reconcile jail workers live via `bannix reload` or `SIGHUP`, inspect offender state via `bannix check-ip` & `bannix strikes`, and export lock-free Prometheus metrics via `bannix metrics`.
 
 ---
 
@@ -117,24 +119,35 @@ bannix status
 ```
 *Example output:*
 ```text
-bannix daemon v0.1.6
+bannix daemon v0.1.7
 Uptime: 1420s
 Backend: nftables (Netlink) (table: bannix_filter)
 Whitelisted: 5 entries
 Currently Banned: 4 IP(s)
+Protection Policies: recidive=enabled, subnet_ban=enabled
 Active Jails (1):
   • ssh        | log: /var/log/auth.log | mode: inotify | retry: 5/600s | ban: 3600s | banned: 4
 ```
 
-### 4. Manual Unban & Ban via CLI
-Unban an IP immediately from the kernel firewall without restarting the daemon:
+### 4. Manual Unban, Subnet Ban, Strike Inspection & Telemetry
+Unban an IP or CIDR subnet immediately (also resets active strikes & recidive history):
 ```bash
 bannix unban 192.168.1.50
+bannix unban 198.51.100.0/24
 ```
 
-Manually ban an attacker for a custom duration (default: 3600s):
+Manually ban an attacker IP or CIDR subnet for a custom duration (default: 3600s):
 ```bash
 bannix ban 203.0.113.99 7200
+bannix ban 198.51.100.0/24 14400
+```
+
+Inspect active strikes, check an IP's complete security status, hot-reload workers, or export Prometheus metrics:
+```bash
+bannix strikes               # View IPs currently accumulating failure strikes
+bannix check-ip 203.0.113.99 # Check whitelist, active ban, subnet ban, strikes & recidive count
+bannix reload                # Live hot-reload configuration & reconcile jail workers via IPC
+bannix metrics               # Export Prometheus text exposition metrics
 ```
 
 ### 5. Live Attack Monitoring

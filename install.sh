@@ -230,7 +230,7 @@ _bannix_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local commands="status list banned unban ban ping"
+    local commands="status list banned strikes check-ip reload metrics unban ban ping"
     local global_opts="-c --config -s --socket -j --json --dry-run --test-config -v --version -h --help"
 
     if [[ $COMP_CWORD -eq 1 ]]; then
@@ -239,8 +239,8 @@ _bannix_completions() {
     fi
 
     case "${COMP_WORDS[1]}" in
-        list)
-            local sub="ssh nginx banned jails --json"
+        list|strikes)
+            local sub="ssh nginx banned jails strikes --json"
             COMPREPLY=( $(compgen -W "$sub" -- "$cur") )
             return 0
             ;;
@@ -300,9 +300,13 @@ _bannix() {
     commands=(
         'status:Show daemon status, uptime, backend, and active jails'
         'list:List configured jails and status'
-        'banned:List currently banned IPs in firewall'
-        'unban:Manually unban an IP from kernel firewall'
-        'ban:Manually ban an IP for specified seconds'
+        'banned:List currently banned IPs and subnets in firewall'
+        'strikes:List IPs currently accumulating failure strikes'
+        'check-ip:Inspect whitelist, ban, strike, and recidive state for an IP'
+        'reload:Hot-reload configuration and reconcile jail workers'
+        'metrics:Export Prometheus metrics'
+        'unban:Manually unban an IP or subnet from kernel firewall'
+        'ban:Manually ban an IP or subnet for specified seconds'
         'ping:Test connectivity to daemon'
     )
 
@@ -766,6 +770,21 @@ ips = [
     "172.16.0.0/12"
 ]
 
+[recidive]
+enabled = true
+window = 86400
+multiplier = 6
+max_bantime = 86400
+permanent_after = 4
+
+[subnet_ban]
+enabled = true
+ipv4_prefix = 24
+ipv6_prefix = 64
+threshold = 3
+window = 3600
+bantime = 7200
+
 # ==============================================================================
 # Jails Configuration
 # ==============================================================================
@@ -791,7 +810,7 @@ findtime = 300
 maxretry = 10
 bantime = 1800                  # 30 menit ban
 patterns = [
-    "directory index of [^ ]* is forbidden",
+    "directory index of",
     "access forbidden by rule"
 ]
 EOF
@@ -846,7 +865,7 @@ findtime = 300
 maxretry = 10
 bantime = 1800
 patterns = [
-    "directory index of [^ ]* is forbidden",
+    "directory index of",
     "access forbidden by rule"
 ]
 EOF
@@ -934,7 +953,7 @@ step_end
 # ------------------------------------------------------------------------------
 # Installation Completion Card
 # ------------------------------------------------------------------------------
-local_ver="$("$BIN_DIR/bannix" -v 2>/dev/null || echo 'v0.1.6')"
+local_ver="$("$BIN_DIR/bannix" -v 2>/dev/null || echo 'v0.1.7')"
 local_ver="${local_ver#bannix }"
 echo -e "\n${GREEN}${BOLD}════════════════════════════════════════════════════════════════════════════${NC}"
 echo -e "  ${GREEN}${BOLD}🎉  bannix INSTALLED & ACTIVATED SUCCESSFULLY!${NC}"

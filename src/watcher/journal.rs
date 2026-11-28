@@ -1,50 +1,202 @@
+use super::{LineBuffer, NonClosingFd};
+use crate::c_ffi::RawSocketBridge;
+use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
+use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 
-const CHUNK_SIZE: usize = 64 * 1024; // 64 KB fixed buffer
-const MAX_LOG_LINE: usize = 64 * 1024;
+enum JournalBackend {
+    UnixSocket {
+        stream: Option<UnixStream>,
+    },
+    SystemdJournal {
+        unit_filter: Option<String>,
+        child: Option<Child>,
+        stdout: Option<ChildStdout>,
+    },
+}
 
-/// Direct socket reader for systemd-journald stdout stream.
-/// Eliminates intermediate rsyslog disk writing and read polling.
+/// Non-blocking reader for systemd-journald logs (both native `journalctl --follow` streaming
+/// and direct Unix domain socket streams).
 pub struct JournalWatcher {
-    socket_path: PathBuf,
-    stream: Option<UnixStream>,
-    buffer: Box<[u8; CHUNK_SIZE]>,
-    carry_over: Vec<u8>,
-    discarding_line: bool,
+    target_path: PathBuf,
+    backend: JournalBackend,
+    async_fd: Option<AsyncFd<NonClosingFd>>,
+    line_buf: LineBuffer,
 }
 
 impl JournalWatcher {
-    pub fn new<P: AsRef<Path>>(socket_path: P) -> Self {
-        let path = socket_path.as_ref().to_path_buf();
-        let stream = UnixStream::connect(&path).ok().and_then(|s| {
-            s.set_nonblocking(true).ok()?;
-            Some(s)
-        });
+    pub fn new<P: AsRef<Path>>(target: P) -> Self {
+        let path_buf = target.as_ref().to_path_buf();
+        let raw_str = path_buf.to_string_lossy().trim().to_string();
 
-        Self {
-            socket_path: path,
-            stream,
-            buffer: Box::new([0u8; CHUNK_SIZE]),
-            carry_over: Vec::with_capacity(512),
-            discarding_line: false,
+        let is_unix_socket = if raw_str.is_empty() {
+            false
+        } else if let Ok(meta) = fs::symlink_metadata(&path_buf) {
+            meta.file_type().is_socket()
+        } else {
+            raw_str.ends_with(".sock") || raw_str.ends_with(".socket")
+        };
+
+        let mut watcher = if is_unix_socket {
+            let stream = UnixStream::connect(&path_buf).ok().and_then(|s| {
+                s.set_nonblocking(true).ok()?;
+                Some(s)
+            });
+            Self {
+                target_path: path_buf,
+                backend: JournalBackend::UnixSocket { stream },
+                async_fd: None,
+                line_buf: LineBuffer::new(),
+            }
+        } else {
+            let unit_filter = Self::parse_unit_filter(&raw_str);
+            Self {
+                target_path: path_buf,
+                backend: JournalBackend::SystemdJournal {
+                    unit_filter,
+                    child: None,
+                    stdout: None,
+                },
+                async_fd: None,
+                line_buf: LineBuffer::new(),
+            }
+        };
+
+        if matches!(watcher.backend, JournalBackend::SystemdJournal { .. }) {
+            let _ = watcher.reconnect();
+        }
+
+        watcher
+    }
+
+    fn parse_unit_filter(raw: &str) -> Option<String> {
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("journald")
+            || raw.eq_ignore_ascii_case("systemd")
+            || raw.starts_with('/')
+        {
+            None
+        } else {
+            Some(raw.to_string())
         }
     }
 
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        &self.target_path
     }
 
     pub fn is_connected(&self) -> bool {
-        self.stream.is_some()
+        match &self.backend {
+            JournalBackend::UnixSocket { stream } => stream.is_some(),
+            JournalBackend::SystemdJournal { stdout, .. } => stdout.is_some(),
+        }
+    }
+
+    fn current_raw_fd(&self) -> Option<RawFd> {
+        match &self.backend {
+            JournalBackend::UnixSocket { stream } => stream.as_ref().map(|s| s.as_raw_fd()),
+            JournalBackend::SystemdJournal { stdout, .. } => stdout.as_ref().map(|s| s.as_raw_fd()),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.async_fd = None;
+        self.line_buf.reset();
+        match &mut self.backend {
+            JournalBackend::UnixSocket { stream } => {
+                *stream = None;
+            }
+            JournalBackend::SystemdJournal { child, stdout, .. } => {
+                *stdout = None;
+                if let Some(mut proc_child) = child.take() {
+                    let _ = proc_child.kill();
+                    let _ = proc_child.wait();
+                }
+            }
+        }
     }
 
     pub fn reconnect(&mut self) -> io::Result<()> {
-        let stream = UnixStream::connect(&self.socket_path)?;
-        stream.set_nonblocking(true)?;
-        self.stream = Some(stream);
-        Ok(())
+        self.disconnect();
+
+        match &mut self.backend {
+            JournalBackend::UnixSocket { stream } => {
+                let s = UnixStream::connect(&self.target_path)?;
+                s.set_nonblocking(true)?;
+                *stream = Some(s);
+                Ok(())
+            }
+            JournalBackend::SystemdJournal {
+                unit_filter,
+                child,
+                stdout,
+            } => {
+                let mut cmd = Command::new("journalctl");
+                cmd.args(["--follow", "--no-tail", "--output=short", "--quiet"]);
+                if let Some(filter) = unit_filter.as_deref() {
+                    if filter.contains('=') {
+                        cmd.arg(filter);
+                    } else {
+                        cmd.args(["-u", filter]);
+                    }
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+
+                let mut spawned = cmd.spawn()?;
+                let out = spawned
+                    .stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("failed to capture journalctl stdout"))?;
+                if !RawSocketBridge::set_nonblocking(out.as_raw_fd()) {
+                    let _ = spawned.kill();
+                    let _ = spawned.wait();
+                    return Err(io::Error::other("failed to set journalctl pipe nonblocking"));
+                }
+                *stdout = Some(out);
+                *child = Some(spawned);
+                Ok(())
+            }
+        }
+    }
+
+    /// Truly asynchronous non-blocking journal line waiter backed by Tokio's `AsyncFd`.
+    pub async fn wait_and_drain<F>(&mut self, mut callback: F) -> Result<usize, io::Error>
+    where
+        F: FnMut(&[u8]),
+    {
+        if !self.is_connected() && self.reconnect().is_err() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return Ok(0);
+        }
+
+        if self.async_fd.is_none() {
+            if let Some(fd) = self.current_raw_fd() {
+                // SAFETY: `fd` stays valid until `disconnect()`, which explicitly drops
+                // `self.async_fd` prior to dropping the owning `UnixStream` or `ChildStdout`.
+                let registered =
+                    unsafe { AsyncFd::register_with_interest(NonClosingFd(fd), Interest::READABLE)? };
+                self.async_fd = Some(registered);
+            }
+        }
+
+        if let Some(async_fd) = self.async_fd.as_ref() {
+            let mut guard = async_fd.readable().await?;
+            guard.clear_ready();
+        } else {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return Ok(0);
+        }
+
+        Ok(self.drain_available(&mut callback))
     }
 
     /// Reads available lines from the journal stream without blocking.
@@ -52,79 +204,63 @@ impl JournalWatcher {
     where
         F: FnMut(&[u8]),
     {
-        let stream = match &mut self.stream {
-            Some(s) => s,
-            None => {
-                let _ = self.reconnect();
-                match &mut self.stream {
-                    Some(s) => s,
-                    None => return 0,
-                }
-            }
-        };
+        if !self.is_connected() && self.reconnect().is_err() {
+            return 0;
+        }
+        self.drain_available(&mut callback)
+    }
 
+    fn drain_available<F>(&mut self, callback: &mut F) -> usize
+    where
+        F: FnMut(&[u8]),
+    {
         let mut lines_count = 0;
+        let mut disconnected = false;
 
         loop {
-            match stream.read(&mut self.buffer[..]) {
+            let buf_slice = self.line_buf.read_slice_mut();
+            let read_res = match &mut self.backend {
+                JournalBackend::UnixSocket {
+                    stream: Some(stream),
+                } => stream.read(buf_slice),
+                JournalBackend::SystemdJournal {
+                    stdout: Some(stdout),
+                    ..
+                } => stdout.read(buf_slice),
+                _ => break,
+            };
+
+            match read_res {
                 Ok(0) => {
-                    // Stream closed
-                    self.stream = None;
+                    disconnected = true;
                     break;
                 }
                 Ok(n) => {
-                    let chunk = &self.buffer[..n];
-                    let mut start = 0;
-                    for (idx, &b) in chunk.iter().enumerate() {
-                        if b != b'\n' {
-                            continue;
-                        }
-                        let line_part = &chunk[start..idx];
-                        start = idx + 1;
-                        if self.discarding_line {
-                            self.discarding_line = false;
-                            self.carry_over.clear();
-                            lines_count += 1;
-                            continue;
-                        }
-                        if self.carry_over.len().saturating_add(line_part.len()) > MAX_LOG_LINE {
-                            self.carry_over.clear();
-                            lines_count += 1;
-                            continue;
-                        }
-                        if self.carry_over.is_empty() {
-                            callback(line_part.strip_suffix(b"\r").unwrap_or(line_part));
-                        } else {
-                            self.carry_over.extend_from_slice(line_part);
-                            callback(
-                                self.carry_over
-                                    .strip_suffix(b"\r")
-                                    .unwrap_or(&self.carry_over),
-                            );
-                            self.carry_over.clear();
-                        }
-                        lines_count += 1;
-                    }
-                    if !self.discarding_line && start < chunk.len() {
-                        let tail = &chunk[start..];
-                        if self.carry_over.len().saturating_add(tail.len()) > MAX_LOG_LINE {
-                            self.carry_over.clear();
-                            self.discarding_line = true;
-                        } else {
-                            self.carry_over.extend_from_slice(tail);
-                        }
-                    }
+                    lines_count += self.line_buf.process_read_bytes(n, &mut *callback);
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     break;
                 }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
                 Err(_) => {
-                    self.stream = None;
+                    disconnected = true;
                     break;
                 }
             }
         }
 
+        if disconnected {
+            self.disconnect();
+        }
+
         lines_count
+    }
+}
+
+impl Drop for JournalWatcher {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }

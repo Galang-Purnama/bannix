@@ -237,3 +237,45 @@ fn test_journal_watcher_unix_socket_stream() {
     server_handle.join().unwrap();
     let _ = fs::remove_file(&sock_path);
 }
+
+#[tokio::test]
+async fn test_inotify_async_wait_and_drain_nonblocking() {
+    let test_dir = PathBuf::from(format!("/tmp/bannix_async_watcher_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&test_dir);
+    fs::create_dir_all(&test_dir).expect("create test dir");
+
+    let log_file = test_dir.join("auth.log");
+    fs::write(&log_file, b"").unwrap();
+
+    let mut watcher = InotifyWatcher::new(&log_file, true).expect("init async watcher");
+    let matcher = PatternMatcher::new(&["Failed password for".to_string()]).unwrap();
+
+    let log_clone = log_file.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut f = OpenOptions::new().append(true).open(&log_clone).unwrap();
+        writeln!(
+            f,
+            "Nov  5 16:00:00 host sshd[99]: Failed password for admin from 198.51.100.88 port 22"
+        )
+        .unwrap();
+    });
+
+    let mut detected = Vec::new();
+    let n = tokio::time::timeout(
+        Duration::from_secs(2),
+        watcher.wait_and_drain(|line| {
+            if let Some(ip) = process_log_line(line, &matcher) {
+                detected.push(ip);
+            }
+        }),
+    )
+    .await
+    .expect("async wait should not time out")
+    .expect("wait_and_drain ok");
+
+    assert_eq!(n, 1);
+    assert_eq!(detected, vec!["198.51.100.88".parse::<IpAddr>().unwrap()]);
+
+    let _ = fs::remove_dir_all(&test_dir);
+}

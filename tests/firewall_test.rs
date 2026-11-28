@@ -1,7 +1,7 @@
 use bannix::firewall::ipset::IpsetBackend;
 use bannix::firewall::iptables::IptablesBackend;
 use bannix::firewall::netlink::NetlinkBackend;
-use bannix::firewall::{auto_detect, detect_backend, FirewallBackend};
+use bannix::firewall::{auto_detect, detect_backend, FirewallBackend, IpSubnet};
 use std::net::IpAddr;
 
 #[test]
@@ -16,7 +16,6 @@ fn test_backend_detection() {
     assert_eq!(iptables.name(), "iptables");
 
     let auto = auto_detect("bannix_test");
-    // In our Linux environment with root, auto should select nftables
     assert_eq!(auto.name(), "nftables (Netlink)");
 }
 
@@ -28,11 +27,17 @@ fn test_iptables_backend_lifecycle() {
 
     let ip1: IpAddr = "192.0.2.1".parse().unwrap();
     let ip2: IpAddr = "192.0.2.2".parse().unwrap();
+    let sub: IpSubnet = IpSubnet::parse_cidr("198.51.100.0/24").unwrap();
 
     assert!(ipt.ban_ip(ip1, 300).is_ok());
     assert!(ipt.is_ip_banned(&ip1));
     assert!(!ipt.is_ip_banned(&ip2));
     assert_eq!(ipt.list_banned().len(), 1);
+
+    assert!(ipt.ban_subnet(sub, 600).is_ok());
+    assert_eq!(ipt.list_banned_subnets().len(), 1);
+    assert!(ipt.unban_subnet(sub).is_ok());
+    assert_eq!(ipt.list_banned_subnets().len(), 0);
 
     assert!(ipt.unban_ip(ip1).is_ok());
     assert!(!ipt.is_ip_banned(&ip1));
@@ -55,6 +60,10 @@ fn test_ipset_backend_lifecycle() {
     assert!(ipset.ban_ip(ip_v6, 60).is_ok());
     assert!(ipset.unban_ip(ip_v6).is_ok());
 
+    let sub_v4 = IpSubnet::parse_cidr("198.51.100.0/24").unwrap();
+    assert!(ipset.ban_subnet(sub_v4, 120).is_ok());
+    assert!(ipset.unban_subnet(sub_v4).is_ok());
+
     assert!(ipset.cleanup().is_ok());
 }
 
@@ -63,13 +72,11 @@ fn test_netlink_kernel_bridge_lifecycle() {
     let table = "bannix_nl_test";
     let mut nft = NetlinkBackend::new(table);
 
-    // 1. Check support
     assert!(
         nft.is_supported(),
         "Kernel netlink socket must be supported"
     );
 
-    // 2. Initialize table, sets (v4 & v6 with timeout flag), chains, and rules
     let init_res = nft.init();
     assert!(
         init_res.is_ok(),
@@ -77,7 +84,7 @@ fn test_netlink_kernel_bridge_lifecycle() {
         init_res.err()
     );
 
-    // Repeated init must be idempotent and flush chain without duplicating rules
+    // Repeated init must be idempotent and flush chains without duplicating rules
     assert!(nft.init().is_ok(), "Repeated Netlink init must succeed");
     let rules_output = std::process::Command::new("nft")
         .args(["list", "chain", "inet", table, "input"])
@@ -91,45 +98,43 @@ fn test_netlink_kernel_bridge_lifecycle() {
         rules_str
     );
 
-    // 3. Ban IPv4 with dynamic kernel timeout (30 seconds)
+    // Individual IPv4 & IPv6 bans
     let ip_v4: IpAddr = "198.51.100.199".parse().unwrap();
-    let ban_v4_res = nft.ban_ip(ip_v4, 30);
-    assert!(
-        ban_v4_res.is_ok(),
-        "Netlink ban IPv4 failed: {:?}",
-        ban_v4_res.err()
-    );
+    assert!(nft.ban_ip(ip_v4, 30).is_ok());
 
-    // 4. Ban IPv6 with dynamic kernel timeout (30 seconds)
     let ip_v6: IpAddr = "2001:db8:ffff::99".parse().unwrap();
-    let ban_v6_res = nft.ban_ip(ip_v6, 30);
+    assert!(nft.ban_ip(ip_v6, 30).is_ok());
+
+    // CIDR Subnet interval bans (including adjacent /24 subnets + IPv6 /64!)
+    let sub_a = IpSubnet::parse_cidr("198.51.100.0/24").unwrap();
+    let sub_b = IpSubnet::parse_cidr("198.51.101.0/24").unwrap();
+    let sub_v6 = IpSubnet::parse_cidr("2001:db8:1234:5678::/64").unwrap();
+
     assert!(
-        ban_v6_res.is_ok(),
-        "Netlink ban IPv6 failed: {:?}",
-        ban_v6_res.err()
+        nft.ban_subnet(sub_a, 60).is_ok(),
+        "Subnet ban A failed"
+    );
+    assert!(
+        nft.ban_subnet(sub_b, 60).is_ok(),
+        "Adjacent subnet ban B failed"
+    );
+    assert!(
+        nft.ban_subnet(sub_v6, 60).is_ok(),
+        "IPv6 /64 subnet ban failed"
     );
 
-    // 5. Unban IPv4
-    let unban_v4_res = nft.unban_ip(ip_v4);
+    let kernel_subs = nft.list_banned_subnets();
     assert!(
-        unban_v4_res.is_ok(),
-        "Netlink unban IPv4 failed: {:?}",
-        unban_v4_res.err()
+        !kernel_subs.is_empty(),
+        "Kernel interval set should contain banned subnets"
     );
 
-    // 6. Unban IPv6
-    let unban_v6_res = nft.unban_ip(ip_v6);
-    assert!(
-        unban_v6_res.is_ok(),
-        "Netlink unban IPv6 failed: {:?}",
-        unban_v6_res.err()
-    );
+    assert!(nft.unban_subnet(sub_a).is_ok());
+    assert!(nft.unban_subnet(sub_b).is_ok());
+    assert!(nft.unban_subnet(sub_v6).is_ok());
 
-    // 7. Cleanup test table
-    let clean_res = nft.cleanup();
-    assert!(
-        clean_res.is_ok(),
-        "Netlink cleanup table failed: {:?}",
-        clean_res.err()
-    );
+    assert!(nft.unban_ip(ip_v4).is_ok());
+    assert!(nft.unban_ip(ip_v6).is_ok());
+
+    assert!(nft.cleanup().is_ok());
 }

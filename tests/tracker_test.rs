@@ -122,3 +122,146 @@ fn test_cidr_whitelist_protection() {
         StrikeResult::BanTriggered { strikes: 2 }
     );
 }
+
+#[test]
+fn test_progressive_recidive_and_subnet_ban_pipeline() {
+    use bannix::config::JailConfig;
+    use bannix::engine::ban_registry::BanRegistry;
+    use bannix::engine::matcher::PatternMatcher;
+    use bannix::engine::metrics::DaemonMetrics;
+    use bannix::engine::tracker::SubnetOffenseTracker;
+    use bannix::firewall::iptables::IptablesBackend;
+    use bannix::firewall::FirewallBackend;
+    use bannix::runtime::process_line_event;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    let mut app_cfg = AppConfig::default();
+    app_cfg.whitelist.ips = vec!["203.0.113.50".to_string()];
+    app_cfg.recidive.enabled = true; // 1h -> 6h -> 24h -> permanent
+    app_cfg.subnet_ban.enabled = true;
+    app_cfg.subnet_ban.threshold = 3;
+    app_cfg.subnet_ban.bantime = 7200;
+
+    let jail = JailConfig {
+        enabled: true,
+        log_path: "/var/log/auth.log".to_string(),
+        mode: "inotify".to_string(),
+        findtime: 600,
+        maxretry: 1, // 1 strike triggers immediate ban for test speed
+        bantime: 3600,
+        recidive: None,
+        subnet_ban: None,
+        patterns: vec!["Failed password".to_string()],
+    };
+
+    let matcher = PatternMatcher::new(&jail.patterns).unwrap();
+    let tracker = SlidingWindowTracker::new(jail.findtime, jail.maxretry);
+    let cfg_arc = Arc::new(RwLock::new(app_cfg));
+    let fw: Arc<Mutex<Box<dyn FirewallBackend>>> =
+        Arc::new(Mutex::new(Box::new(IptablesBackend::new("bannix_pipe"))));
+    let bans = Arc::new(RwLock::new(BanRegistry::new()));
+    let sub_tracker = Arc::new(SubnetOffenseTracker::new());
+    let metrics = Arc::new(DaemonMetrics::new());
+    let j_metrics = metrics.jail_metrics("ssh");
+
+    let repeat_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let line1 = b"Failed password for root from 198.51.100.10 port 22";
+
+    // Offense #1 -> 3600s (1h)
+    process_line_event(
+        "ssh",
+        line1,
+        &matcher,
+        &tracker,
+        &cfg_arc,
+        &jail,
+        &fw,
+        &bans,
+        &sub_tracker,
+        &metrics,
+        &j_metrics,
+        true,
+    );
+    let b1 = bans
+        .read()
+        .unwrap()
+        .get_active_ban(&repeat_ip, BanRegistry::current_timestamp())
+        .unwrap();
+    assert_eq!(b1.duration_secs, 3600);
+    assert_eq!(b1.offense_count, 1);
+
+    // Duplicate log line while already banned is skipped (no redundant re-ban!)
+    process_line_event(
+        "ssh",
+        line1,
+        &matcher,
+        &tracker,
+        &cfg_arc,
+        &jail,
+        &fw,
+        &bans,
+        &sub_tracker,
+        &metrics,
+        &j_metrics,
+        true,
+    );
+    assert_eq!(
+        bans.read()
+            .unwrap()
+            .get_active_ban(&repeat_ip, BanRegistry::current_timestamp())
+            .unwrap()
+            .offense_count,
+        1
+    );
+
+    // Simulate ban expiry, then Offense #2 -> escalates to 21600s (6h)!
+    bans.read().unwrap().remove_ban(&repeat_ip);
+    process_line_event(
+        "ssh",
+        line1,
+        &matcher,
+        &tracker,
+        &cfg_arc,
+        &jail,
+        &fw,
+        &bans,
+        &sub_tracker,
+        &metrics,
+        &j_metrics,
+        true,
+    );
+    let b2 = bans
+        .read()
+        .unwrap()
+        .get_active_ban(&repeat_ip, BanRegistry::current_timestamp())
+        .unwrap();
+    assert_eq!(b2.duration_secs, 21_600);
+    assert_eq!(b2.offense_count, 2);
+
+    // Now 2 more distinct IPs in 198.51.100.0/24 attack -> triggers automatic /24 subnet ban!
+    for line in [
+        &b"Failed password for root from 198.51.100.11 port 22"[..],
+        &b"Failed password for root from 198.51.100.12 port 22"[..],
+    ] {
+        process_line_event(
+            "ssh",
+            line,
+            &matcher,
+            &tracker,
+            &cfg_arc,
+            &jail,
+            &fw,
+            &bans,
+            &sub_tracker,
+            &metrics,
+            &j_metrics,
+            true,
+        );
+    }
+
+    assert_eq!(bans.read().unwrap().total_active_subnets(), 1);
+    assert!(bans.read().unwrap().is_ip_or_subnet_banned(
+        "198.51.100.250".parse().unwrap(),
+        BanRegistry::current_timestamp()
+    ));
+}

@@ -15,6 +15,23 @@ ips = [
     "172.16.0.0/12"
 ]
 
+[recidive]
+# Progressive / Exponential Ban: eskalasi durasi otomatis bagi pelanggar berulang (1h -> 6h -> 24h -> permanent)
+enabled = true
+window = 86400                  # Jendela evaluasi residivis (24 jam)
+multiplier = 6                  # Faktor pengali tiap kena ban ulang
+max_bantime = 86400             # Batas maksimum sebelum permanen (24 jam)
+permanent_after = 4             # Ban ke-4 dalam window otomatis menjadi permanen (0 = nonaktif)
+
+[subnet_ban]
+# Otomatis blokir blok CIDR (/24 IPv4 & /64 IPv6) menggunakan nftables interval set saat serangan botnet terdistribusi
+enabled = true
+ipv4_prefix = 24
+ipv6_prefix = 64
+threshold = 3                   # Jumlah IP berbeda dalam 1 subnet sebelum seluruh subnet di-ban
+window = 3600                   # Evaluasi 1 jam
+bantime = 7200                  # Durasi ban subnet (2 jam; 0 = permanen)
+
 # ==============================================================================
 # Jails Configuration
 # ==============================================================================
@@ -25,7 +42,7 @@ log_path = "/var/log/auth.log"
 mode = "inotify"                # inotify | journald
 findtime = 600                  # 10 menit evaluasi
 maxretry = 5                    # 5 kali salah password langsung ban
-bantime = 3600                  # 1 jam ban (0 = permanen)
+bantime = 3600                  # 1 jam ban awal (0 = permanen)
 patterns = [
     "Failed password for",
     "Invalid user",
@@ -40,7 +57,6 @@ findtime = 300
 maxretry = 10
 bantime = 1800                  # 30 menit ban
 patterns = [
-    "directory index of [^ ]* is forbidden",
+    "directory index of",
     "access forbidden by rule"
 ]
-

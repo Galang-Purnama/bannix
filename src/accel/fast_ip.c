@@ -44,11 +44,16 @@ int fast_ip_parse_ipv4(const uint8_t *buf, size_t len, uint32_t *out_be32) {
 
 static inline int is_token_delim(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '[' || c == ']' ||
-           c == '(' || c == ')' || c == ',' || c == ';' || c == '"' || c == '\'';
+           c == '(' || c == ')' || c == '<' || c == '>' || c == ',' || c == ';' ||
+           c == '"' || c == '\'';
+}
+
+static inline int is_leading_wrapper(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '[' || c == '(' || c == '<' || c == '"' || c == '\'';
 }
 
 static int try_parse_ip_token(const uint8_t *token, size_t len, uint8_t *out_is_v6, uint8_t *out_ip_bytes) {
-    if (len == 0 || len > 45) {
+    if (len == 0 || len > 60) {
         return -1;
     }
 
@@ -79,12 +84,19 @@ static int try_parse_ip_token(const uint8_t *token, size_t len, uint8_t *out_is_
         return 0;
     }
 
-    // Try IPv6 if colons are present
+    // Try IPv6 if colons are present (strip optional %zone_id suffix)
     if (colon_count >= 2) {
+        size_t v6_len = len;
+        for (size_t i = 0; i < len; i++) {
+            if (token[i] == '%') {
+                v6_len = i;
+                break;
+            }
+        }
         char temp_str[48];
-        if (len < sizeof(temp_str)) {
-            memcpy(temp_str, token, len);
-            temp_str[len] = '\0';
+        if (v6_len > 0 && v6_len < sizeof(temp_str)) {
+            memcpy(temp_str, token, v6_len);
+            temp_str[v6_len] = '\0';
             struct in6_addr in6;
             if (inet_pton(AF_INET6, temp_str, &in6) == 1) {
                 *out_is_v6 = 1;
@@ -131,7 +143,7 @@ int fast_ip_extract(const uint8_t *buf, size_t len, uint8_t *out_is_v6, uint8_t 
             }
             if (memcmp(buf + i, needle, nlen) == 0) {
                 const uint8_t *start = buf + i + nlen;
-                while (start < buf + len && (*start == ' ' || *start == '\t')) {
+                while (start < buf + len && is_leading_wrapper(*start)) {
                     start++;
                 }
                 const uint8_t *end = start;

@@ -1,6 +1,6 @@
 [package]
 name = "bannix"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 authors = ["Galang Purnama <galangpurnama907@gmail.com>"]
 description = "Ultra-fast, zero-overhead Intrusion Prevention System in Rust"
@@ -15,11 +15,10 @@ name = "bannix"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt", "time", "net", "io-util", "signal"], default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "io-util", "signal", "sync"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 aho-corasick = "1.1"
-socket2 = "0.6"
 libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }

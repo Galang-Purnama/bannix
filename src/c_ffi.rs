@@ -1,8 +1,8 @@
 use std::ffi::CString;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-#[allow(dead_code)]
 extern "C" {
     pub fn fast_ip_parse_ipv4(buf: *const u8, len: usize, out_be32: *mut u32) -> libc::c_int;
     pub fn fast_ip_extract(
@@ -57,6 +57,46 @@ extern "C" {
     pub fn c_socket_set_nonblocking(fd: libc::c_int) -> libc::c_int;
     pub fn c_net_get_ifindex(ifname: *const libc::c_char) -> libc::c_int;
     pub fn c_net_is_iface_up(ifname: *const libc::c_char) -> libc::c_int;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelEnvironment {
+    BareMetal,
+    Docker,
+    Lxc,
+    OpenVz,
+    Wsl,
+    Unknown(i32),
+}
+
+impl KernelEnvironment {
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::BareMetal,
+            1 => Self::Docker,
+            2 => Self::Lxc,
+            3 => Self::OpenVz,
+            4 => Self::Wsl,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BareMetal => "baremetal/kvm",
+            Self::Docker => "docker/containerd",
+            Self::Lxc => "lxc",
+            Self::OpenVz => "openvz/virtuozzo",
+            Self::Wsl => "wsl",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for KernelEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Safe Rust wrapper for C fast_ip parser.
@@ -225,6 +265,10 @@ impl KernelProbeBridge {
         unsafe { c_kernel_detect_environment() }
     }
 
+    pub fn detect_env() -> KernelEnvironment {
+        KernelEnvironment::from_code(Self::detect_environment())
+    }
+
     pub fn has_net_admin() -> bool {
         unsafe { c_kernel_has_net_admin() == 1 }
     }
@@ -284,6 +328,15 @@ mod tests {
         let log = b"Nov 5 15:00:00 server sshd[123]: Failed password for root from 203.0.113.195 port 44321 ssh2";
         let extracted = FastIpBridge::extract_ip(log).expect("extract ip");
         assert_eq!(extracted, "203.0.113.195".parse::<IpAddr>().unwrap());
+
+        let log_v6_bracket =
+            b"2026/11/05 15:00:00 [error] access forbidden, client: [2001:db8::abcd]:54321";
+        let extracted_v6 = FastIpBridge::extract_ip(log_v6_bracket).expect("extract bracketed v6");
+        assert_eq!(extracted_v6, "2001:db8::abcd".parse::<IpAddr>().unwrap());
+
+        let log_v6_zone = b"Failed password for root from fe80::1%eth0 port 22";
+        let extracted_zone = FastIpBridge::extract_ip(log_v6_zone).expect("extract zone v6");
+        assert_eq!(extracted_zone, "fe80::1".parse::<IpAddr>().unwrap());
     }
 
     #[test]
