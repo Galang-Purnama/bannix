@@ -175,7 +175,7 @@ fn test_inotify_fragmented_partial_writes() {
 }
 
 #[test]
-fn test_inotify_discards_oversized_lines_without_merging_next_line() {
+fn test_oversized_line_is_scanned_not_dropped() {
     let test_dir = PathBuf::from(format!("/tmp/bannix_oversize_{}", std::process::id()));
     let _ = fs::remove_dir_all(&test_dir);
     fs::create_dir_all(&test_dir).expect("create test dir");
@@ -186,16 +186,139 @@ fn test_inotify_discards_oversized_lines_without_merging_next_line() {
         .truncate(true)
         .open(&log_file)
         .unwrap();
-    file.write_all(&vec![b'x'; 70 * 1024]).unwrap();
+
+    // Forged 70 KB username must not hide the failed-login line from the matcher.
+    let mut forged = Vec::from("Failed password for invalid user ".as_bytes());
+    forged.extend_from_slice(&vec![b'A'; 70 * 1024]);
+    forged.extend_from_slice(b" from 203.0.113.9 port 22");
+    file.write_all(&forged).unwrap();
     writeln!(file).unwrap();
     writeln!(file, "Failed password from 192.0.2.44").unwrap();
     drop(file);
 
     let mut watcher = InotifyWatcher::new(&log_file, false).expect("init watcher");
-    let mut lines = Vec::new();
-    watcher.drain_file_to_eof(|line| lines.push(line.to_vec()));
-    assert_eq!(lines, vec![b"Failed password from 192.0.2.44".to_vec()]);
+    let matcher = PatternMatcher::new(&["Failed password".to_string()]).unwrap();
+    let mut ips = Vec::new();
+    watcher.drain_file_to_eof(|line| {
+        if let Some(ip) = process_log_line(line, &matcher) {
+            ips.push(ip);
+        }
+    });
+    assert_eq!(
+        ips,
+        vec![
+            "203.0.113.9".parse::<IpAddr>().unwrap(),
+            "192.0.2.44".parse::<IpAddr>().unwrap()
+        ]
+    );
+    assert_eq!(watcher.truncated_lines(), 1);
     let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn test_inotify_copytruncate_rewinds_and_resumes() {
+    let test_dir = PathBuf::from(format!("/tmp/bannix_copytrunc_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&test_dir);
+    fs::create_dir_all(&test_dir).expect("create test dir");
+    let log_file = test_dir.join("auth.log");
+    let matcher = PatternMatcher::new(&["Failed password".to_string()]).unwrap();
+
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_file)
+            .unwrap();
+        writeln!(f, "Failed password for root from 198.51.100.1 port 22").unwrap();
+        writeln!(f, "padding line to push the read offset forward").unwrap();
+        writeln!(f, "padding line to push the read offset forward").unwrap();
+    }
+
+    let mut watcher = InotifyWatcher::new(&log_file, false).expect("init watcher");
+    let mut ips = Vec::new();
+    watcher.drain_file_to_eof(|line| {
+        if let Some(ip) = process_log_line(line, &matcher) {
+            ips.push(ip);
+        }
+    });
+    assert_eq!(ips.len(), 1);
+
+    // copytruncate: same inode, file shrunk, then rewritten from the top.
+    {
+        let f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&log_file)
+            .unwrap();
+        drop(f);
+        let mut f = OpenOptions::new().append(true).open(&log_file).unwrap();
+        writeln!(f, "Failed password for root from 198.51.100.2 port 22").unwrap();
+    }
+
+    sleep(Duration::from_millis(50));
+    watcher
+        .poll_next_lines(200, |line| {
+            if let Some(ip) = process_log_line(line, &matcher) {
+                ips.push(ip);
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        ips,
+        vec![
+            "198.51.100.1".parse::<IpAddr>().unwrap(),
+            "198.51.100.2".parse::<IpAddr>().unwrap()
+        ]
+    );
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[tokio::test]
+async fn test_inotify_missing_log_recovers_when_file_appears() {
+    let test_dir = PathBuf::from(format!("/tmp/bannix_missing_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&test_dir);
+    fs::create_dir_all(&test_dir).expect("create test dir");
+    let log_file = test_dir.join("auth.log");
+    assert!(!log_file.exists());
+
+    let mut watcher = InotifyWatcher::new(&log_file, false).expect("init watcher");
+    assert!(!watcher.is_active());
+
+    let writer = {
+        let p = log_file.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&p)
+                .unwrap();
+            writeln!(f, "Failed password for root from 198.51.100.3 port 22").unwrap();
+        })
+    };
+
+    let mut ips = Vec::new();
+    for _ in 0..40 {
+        watcher
+            .wait_and_drain(|line| {
+                if let Some(ip) = process_log_line(line, &matcher()) {
+                    ips.push(ip);
+                }
+            })
+            .await
+            .unwrap();
+        if !ips.is_empty() {
+            break;
+        }
+    }
+    writer.await.unwrap();
+    assert_eq!(ips, vec!["198.51.100.3".parse::<IpAddr>().unwrap()]);
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+fn matcher() -> PatternMatcher {
+    PatternMatcher::new(&["Failed password".to_string()]).unwrap()
 }
 
 #[test]

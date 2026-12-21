@@ -119,7 +119,7 @@ bannix status
 ```
 *Example output:*
 ```text
-bannix daemon v0.1.7
+bannix daemon v0.1.8
 Uptime: 1420s
 Backend: nftables (Netlink) (table: bannix_filter)
 Whitelisted: 5 entries

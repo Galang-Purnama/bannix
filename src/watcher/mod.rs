@@ -21,14 +21,22 @@ impl AsRawFd for NonClosingFd {
 
 pub const CHUNK_SIZE: usize = 64 * 1024; // 64 KB fixed read buffer
 pub const MAX_LOG_LINE: usize = 64 * 1024;
+/// Bytes kept from the end of an oversized line. Offender IP sits near the tail of SSH-style
+/// lines, so bounded lines must never be dropped unscanned.
+pub const TAIL_KEEP: usize = 4 * 1024;
 
-/// Shared zero-allocation-per-line framing buffer used by both `InotifyWatcher` and `JournalWatcher`.
-/// Safely reassembles fragmented partial writes and discards oversized (> 64 KB) lines without
-/// merging them into subsequent log lines.
+/// Shared framing buffer used by `InotifyWatcher` and `JournalWatcher`.
+/// Reassembles fragmented writes. An oversized line is not dropped: its first `MAX_LOG_LINE`
+/// bytes (head) and a rolling `TAIL_KEEP` window of the newest bytes (tail) are emitted as one
+/// synthetic line `head + ' ' + tail`, so forged long usernames or log bodies cannot bypass
+/// pattern matching or IP extraction.
 pub struct LineBuffer {
     read_buf: Box<[u8; CHUNK_SIZE]>,
-    carry_over: Vec<u8>,
-    discarding_line: bool,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    overflowed: bool,
+    composite: Vec<u8>,
+    truncated_lines: u64,
 }
 
 impl Default for LineBuffer {
@@ -41,8 +49,11 @@ impl LineBuffer {
     pub fn new() -> Self {
         Self {
             read_buf: Box::new([0u8; CHUNK_SIZE]),
-            carry_over: Vec::with_capacity(512),
-            discarding_line: false,
+            head: Vec::with_capacity(512),
+            tail: Vec::new(),
+            overflowed: false,
+            composite: Vec::new(),
+            truncated_lines: 0,
         }
     }
 
@@ -53,73 +64,116 @@ impl LineBuffer {
 
     #[inline]
     pub fn reset(&mut self) {
-        self.carry_over.clear();
-        self.discarding_line = false;
+        self.head.clear();
+        self.tail.clear();
+        self.overflowed = false;
+    }
+
+    /// Number of oversized lines that were scanned head+tail instead of being dropped.
+    #[inline]
+    pub fn truncated_lines(&self) -> u64 {
+        self.truncated_lines
     }
 
     /// Processes `n` bytes previously read into `self.read_buf` and invokes `callback` for each complete line.
-    pub fn process_read_bytes<F>(&mut self, n: usize, callback: F) -> usize
+    pub fn process_read_bytes<F>(&mut self, n: usize, mut callback: F) -> usize
     where
         F: FnMut(&[u8]),
     {
-        let chunk = &self.read_buf[..n];
-        Self::process_chunk(
-            &mut self.carry_over,
-            &mut self.discarding_line,
-            chunk,
-            callback,
-        )
-    }
-
-    pub fn process_chunk<F>(
-        carry_over: &mut Vec<u8>,
-        discarding_line: &mut bool,
-        chunk: &[u8],
-        mut callback: F,
-    ) -> usize
-    where
-        F: FnMut(&[u8]),
-    {
+        let n = n.min(CHUNK_SIZE);
         let mut count = 0;
-        let mut start = 0;
+        let mut start = 0usize;
 
-        for (idx, &b) in chunk.iter().enumerate() {
-            if b != b'\n' {
+        for idx in 0..n {
+            if self.read_buf[idx] != b'\n' {
                 continue;
             }
-            let line_part = &chunk[start..idx];
-            start = idx + 1;
-            if *discarding_line {
-                *discarding_line = false;
-                carry_over.clear();
-                count += 1;
-                continue;
-            }
-            if carry_over.len().saturating_add(line_part.len()) > MAX_LOG_LINE {
-                carry_over.clear();
-                count += 1;
-                continue;
-            }
-            if carry_over.is_empty() {
-                callback(line_part.strip_suffix(b"\r").unwrap_or(line_part));
-            } else {
-                carry_over.extend_from_slice(line_part);
-                callback(carry_over.strip_suffix(b"\r").unwrap_or(carry_over));
-                carry_over.clear();
-            }
+            self.feed(start, idx);
+            self.finish_line(&mut callback);
             count += 1;
+            start = idx + 1;
         }
 
-        if !*discarding_line && start < chunk.len() {
-            let tail = &chunk[start..];
-            if carry_over.len().saturating_add(tail.len()) > MAX_LOG_LINE {
-                carry_over.clear();
-                *discarding_line = true;
-            } else {
-                carry_over.extend_from_slice(tail);
-            }
+        if start < n {
+            self.feed(start, n);
         }
         count
+    }
+
+    /// Feeds `read_buf[start..end]` into the current line: head up to `MAX_LOG_LINE`, then tail window.
+    fn feed(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let mut pos = start;
+        if !self.overflowed {
+            let room = MAX_LOG_LINE.saturating_sub(self.head.len());
+            let take = room.min(end - pos);
+            self.head.extend_from_slice(&self.read_buf[pos..pos + take]);
+            pos += take;
+            if pos < end {
+                self.overflowed = true;
+            }
+        }
+        if self.overflowed {
+            let mut tail = std::mem::take(&mut self.tail);
+            Self::push_tail_buf(&mut tail, &self.read_buf[pos..end]);
+            self.tail = tail;
+        }
+    }
+
+    fn push_tail_buf(tail: &mut Vec<u8>, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= TAIL_KEEP {
+            tail.clear();
+            tail.extend_from_slice(&bytes[bytes.len() - TAIL_KEEP..]);
+            return;
+        }
+        tail.extend_from_slice(bytes);
+        let excess = tail.len().saturating_sub(TAIL_KEEP);
+        if excess > 0 {
+            tail.drain(..excess);
+        }
+    }
+
+    fn finish_line<F>(&mut self, callback: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
+        if !self.overflowed {
+            let line = self.head.strip_suffix(b"\r").unwrap_or(&self.head);
+            callback(line);
+            self.head.clear();
+            return;
+        }
+
+        self.truncated_lines += 1;
+        if self.truncated_lines % 10_000 == 1 {
+            tracing::warn!(
+                "Scanned {} oversized log line(s) head+tail (line limit {} bytes)",
+                self.truncated_lines,
+                MAX_LOG_LINE
+            );
+        }
+
+        // Space separator: a token cut at the boundary must not fuse into a bogus IP or pattern.
+        self.composite.clear();
+        self.composite.extend_from_slice(&self.head);
+        self.composite.push(b' ');
+        self.composite.extend_from_slice(&self.tail);
+        if let Some(stripped) = self.composite.strip_suffix(b"\r") {
+            callback(stripped);
+        } else {
+            let composite = std::mem::take(&mut self.composite);
+            callback(&composite);
+            self.composite = composite;
+            self.composite.clear();
+        }
+        self.head.clear();
+        self.tail.clear();
+        self.overflowed = false;
     }
 }
 

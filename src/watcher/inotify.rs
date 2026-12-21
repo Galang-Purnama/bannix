@@ -19,6 +19,7 @@ pub struct InotifyWatcher {
     async_fd: Option<AsyncFd<NonClosingFd>>,
     line_buf: LineBuffer,
     seek_to_end: bool,
+    reopen_attempts: u32,
 }
 
 impl InotifyWatcher {
@@ -33,6 +34,7 @@ impl InotifyWatcher {
             async_fd: None,
             line_buf: LineBuffer::new(),
             seek_to_end,
+            reopen_attempts: 0,
         };
 
         // Try initial open (if file already exists)
@@ -46,6 +48,12 @@ impl InotifyWatcher {
 
     pub fn is_active(&self) -> bool {
         self.file_fd >= 0 && self.watch_desc >= 0
+    }
+
+    /// Number of oversized log lines scanned as head+tail instead of dropped.
+    #[inline]
+    pub fn truncated_lines(&self) -> u64 {
+        self.line_buf.truncated_lines()
     }
 
     fn ensure_inotify_fd(&mut self) -> Result<(), io::Error> {
@@ -148,9 +156,28 @@ impl InotifyWatcher {
     {
         if self.file_fd < 0 {
             if self.open_and_watch().is_ok() {
+                if self.reopen_attempts > 0 {
+                    tracing::info!(
+                        "Log file {} opened after {} retry attempt(s)",
+                        self.file_path.display(),
+                        self.reopen_attempts
+                    );
+                    self.reopen_attempts = 0;
+                }
                 return Ok(self.drain_file_to_eof(&mut callback));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Log may not exist yet (early boot, rotated away). Keep retrying with bounded backoff
+            // instead of failing the worker permanently.
+            self.reopen_attempts = self.reopen_attempts.saturating_add(1);
+            if self.reopen_attempts == 1 || self.reopen_attempts.is_multiple_of(60) {
+                tracing::warn!(
+                    "Log file {} not available (attempt {}), retrying",
+                    self.file_path.display(),
+                    self.reopen_attempts
+                );
+            }
+            let delay_ms = (100 * self.reopen_attempts as u64).min(1000);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             return Ok(0);
         }
 
@@ -278,6 +305,38 @@ impl InotifyWatcher {
     {
         if self.file_fd < 0 {
             return 0;
+        }
+
+        // copytruncate rotation: the inode is reused and the file shrinks. Without this check the
+        // read offset sits past EOF forever and the jail goes blind. Detect shrink and rewind.
+        // Only when the path still resolves to the same inode; a replaced file is handled by
+        // reopen-on-move instead, rewinding here would replay the rotated content twice.
+        let same_inode = {
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: `file_fd` is a valid, owned descriptor; wrapper prevents closing it.
+            let borrowed =
+                std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.file_fd) });
+            match (borrowed.metadata(), std::fs::metadata(&self.file_path)) {
+                (Ok(a), Ok(b)) => {
+                    use std::os::unix::fs::MetadataExt;
+                    a.dev() == b.dev() && a.ino() == b.ino()
+                }
+                _ => false,
+            }
+        };
+        if same_inode {
+            if let Ok(meta) = std::fs::metadata(&self.file_path) {
+                let pos = unsafe { libc::lseek(self.file_fd, 0, libc::SEEK_CUR) };
+                if pos > 0 && meta.len() < pos as u64 {
+                    unsafe { libc::lseek(self.file_fd, 0, libc::SEEK_SET) };
+                    self.line_buf.reset();
+                    tracing::info!(
+                        "Detected log truncation (copytruncate) on {}: rewound from {} to 0",
+                        self.file_path.display(),
+                        pos
+                    );
+                }
+            }
         }
 
         let mut lines_count = 0;
